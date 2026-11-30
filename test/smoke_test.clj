@@ -161,6 +161,41 @@
                 [project-dir "baz/quux" "1.0.0" "leiningen"]]
                @calls))))))
 
+(deftest test-antq-cmd
+  (testing "antq is pointed at the project, but run from an empty directory so the project's deps.edn isn't merged in"
+    (with-temp-dir [project-dir]
+      (let [[opts & cmd] (#'clojure-dependabot/antq-cmd project-dir "--upgrade")
+            working-dir (:dir opts)]
+        (is (not= project-dir working-dir))
+        (is (fs/directory? working-dir))
+        (is (empty? (fs/list-dir working-dir)) "antq also scans its working directory, which must have no project files")
+        (is (= ["clojure" "-Sdeps" @#'clojure-dependabot/deps-edn "-M" "-m" "antq.core"] (take 6 cmd)))
+        (is (= ["--directory" project-dir "--upgrade"] (drop 6 cmd)))))))
+
+(deftest test-manage-prs-continues-after-failed-antq-update
+  (testing "an update antq can't make is warned about, and the other updates and the PR still happen"
+    (with-temp-dir [workspace]
+      (let [project-dir (str (fs/create-dirs (fs/path workspace "foo")))
+            file {:full-path (str (fs/path project-dir "deps.edn"))
+                  :project-path "foo/deps.edn"}
+            alerts [{:dependency {:manifest-path "foo/deps.edn" :package {:name "foo:bar"}}}]
+            outdated {"foo/deps.edn" #{{:name "baz/quux" :latest-version "1.0.0"}}}
+            calls (atom [])
+            out (with-out-str
+                  (with-redefs [babashka.process/sh bail
+                                clojure-dependabot/list-prs (constantly "[]")
+                                clojure-dependabot/antq-update (fn [_dir package & _]
+                                                                 (swap! calls conj [:update package])
+                                                                 (when (= "foo/bar" package)
+                                                                   (throw (ex-info "Process erred" {:err "upgrade failed"}))))
+                                clojure-dependabot/vuln-summary (constantly "body")
+                                clojure-dependabot/file-changed-in-git? (constantly true)
+                                clojure-dependabot/open-pr (fn [{:keys [file]}] (swap! calls conj [:open file]))]
+                    (#'clojure-dependabot/manage-prs alerts outdated [file] {:security-updates-only false})))]
+        (is (= [[:update "foo/bar"] [:update "baz/quux"] [:open "foo/deps.edn"]] @calls))
+        (is (warned-about? out "foo/deps.edn"))
+        (is (str/includes? out "upgrade failed") "antq's error output is logged")))))
+
 (deftest test-gh-package->antq-name
   (let [gh-package->antq-name #'clojure-dependabot/gh-package->antq-name]
     (is (= "com.fasterxml.jackson.core/jackson-databind"
