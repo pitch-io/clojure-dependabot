@@ -449,6 +449,18 @@
       (str "/repos/" github-repository "/dependency-graph/snapshots")
       "--input" "-"))
 
+(defn- remove-generated-pom
+  "Undoes generating the pom.xml in `dir`, which was only needed for the dependency tree.
+
+  A pom.xml that isn't tracked by git is deleted, so antq doesn't update it and it isn't left in
+  the workspace. A tracked pom.xml is kept, as part of the project, but restored to its committed
+  version: generating it may have changed it (e.g. reformatted it), and those changes would
+  otherwise be committed to the project's PR. antq then updates it along with the project file."
+  [dir]
+  (if (-> (sh {:dir dir} "git" "ls-files" "--" "pom.xml") :out str/blank?)
+    (fs/delete-if-exists (fs/path dir "pom.xml"))
+    (sh {:dir dir} "git" "restore" "--" "pom.xml")))
+
 (defn- mvn-scan
   "Submits a dependency snapshot for each project, and returns `files` with each project's Maven
   dependency tree (see `mvn-tree`) as `:dep-tree`, so later steps don't need the pom.xml."
@@ -471,8 +483,7 @@
             (retry 2 (submit-snapshot snapshot opts))
             (assoc file :dep-tree dep-tree))
           (finally
-            ;; always remove the pom.xml so `antq` or other tools don't try to manage it
-            (fs/delete-if-exists (fs/path dir "pom.xml"))))))
+            (remove-generated-pom dir)))))
     files))
 
 (defn- alert-for-project?
@@ -622,10 +633,20 @@
                   :version (:version dependency)}]
       (every? #(not (antq-dependency-matches parsed %)) ignore-dependencies))))
 
+(defn- report-for-file?
+  "Whether an antq `report` is about the project `file`. antq reports on every project file it
+  finds in the project's directory (e.g. a project.clj next to a deps.edn, a shadow-cljs.edn, or
+  GitHub workflows), and in `:local/root` dependencies. It names each by the `--directory` it was
+  given joined with the file's name, i.e. the absolute path."
+  [file report]
+  (letfn [(canonical [path] (-> path fs/absolutize fs/normalize str))]
+    (= (canonical (:full-path file)) (canonical (:file report)))))
+
 (defn- list-outdated [files & {:keys [ignore-dependencies]}]
   (->> files
        (map (fn [f] {:file (:project-path f)
                      :reports (->> (list-outdated-for f)
+                                   (filter #(report-for-file? f %))
                                    (filter #(antq-dependency-should-keep % ignore-dependencies)))}))
        (reduce (fn [acc {:keys [file reports]}]
                  (assoc acc
@@ -642,11 +663,11 @@
   {:pre [(s/assert fs/directory? dir)]}
   (log "Updating" (pr-str package) "in" (pr-str dir))
   ;; `sh` throws if antq couldn't upgrade the package, as it then exits with 1
-  (-> (apply sh (antq-cmd dir
-                          "--upgrade"
-                          "--force"
-                          (str "--focus=" package (if (and (some? version) (not-empty version)) (str "@" version) ""))
-                          (str "--skip=" skip)))
+  (-> (apply sh (apply antq-cmd dir
+                       "--upgrade"
+                       "--force"
+                       (str "--focus=" package (if (and (some? version) (not-empty version)) (str "@" version) ""))
+                       (map #(str "--skip=" %) skip)))
       :out))
 
 (defn- list-prs [github-workspace]
@@ -705,6 +726,27 @@
           (when (seq labels)
             ["--label" (str/join "," labels)])))
 
+(defn- workspace-changed?
+  "Whether any file tracked by git in the workspace has changed. Untracked files (e.g. a `.cpcache`
+  or `target` directory) are ignored, as they are never committed."
+  [github-workspace]
+  (-> (git github-workspace "status" "--porcelain" "--untracked-files=no")
+      :out
+      str/blank?
+      not))
+
+(defn- commit-changes
+  "Commits every changed file tracked by git, not only the project file, as an update to the
+  project file can change others too, e.g. a `:local/root` dependency's deps.edn."
+  [github-workspace file]
+  ;; TODO a nicer commit message with full details
+  (git github-workspace "commit" "--all" "-m" (commit-message file)))
+
+(defn- discard-changes
+  "Discards the changes to every file tracked by git, e.g. when an update is skipped."
+  [github-workspace]
+  (git github-workspace "restore" "--" "."))
+
 (defn- open-pr
   [{:keys [file branch github-ref github-workspace] :as opts}]
 
@@ -715,13 +757,12 @@
       (do
         (warn "Not opening a PR for" file "because branch" branch "already exists and has commits"
               "not made by clojure-dependabot. Delete the branch to have a PR opened on the next run.")
-        (git github-workspace "restore" "--" file))
+        (discard-changes github-workspace))
       (do
         (git github-workspace "switch" base-branch)
         (git github-workspace "checkout" "-B" branch)
         (try
-          ;; TODO a nicer commit message with full details
-          (git github-workspace "commit" file "-m" (commit-message file))
+          (commit-changes github-workspace file)
           (git github-workspace "push" "--force" "origin" branch)
           (apply gh github-workspace (gh-pr-create-args opts))
           (finally
@@ -756,14 +797,13 @@
     (if (= :skip plan)
       (do
         (log "Skipping update of PR" number "because branch" branch "has commits not made by clojure-dependabot")
-        (git github-workspace "restore" "--" file)
+        (discard-changes github-workspace)
         (notify-pr-update-skipped number opts))
       (do
         (git github-workspace "switch" base-branch)
         (git github-workspace "checkout" "-B" branch)
         (try
-          ;; TODO a nicer commit message with full details
-          (git github-workspace "commit" file "-m" (commit-message file))
+          (commit-changes github-workspace file)
           (if (and (= :overwrite plan) (git-ok? github-workspace "diff" "--quiet" "FETCH_HEAD" "HEAD"))
             (log "PR" number "branch is already up to date")
             (git github-workspace "push" "--force" "origin" branch))
@@ -791,21 +831,20 @@
           number)))
   nil)
 
-(defn- file-changed-in-git?
-  [file]
-  {:pre [(s/assert string? file)]}
-  (-> (sh {:dir (-> file fs/parent str)} "git" "status" "--porcelain" "--" file)
-      :out
-      str/trim
-      not-empty
-      boolean))
+(def ^:private antq-project-types
+  "The project types antq's `--skip` option accepts."
+  #{"babashka" "boot" "circle-ci" "clojure-cli" "github-action" "gradle" "leiningen" "pom" "shadow-cljs"})
 
 (defn- antq-skip
-  "The project type antq should skip, so it only updates the given project file."
+  "The project types antq should skip, so it only updates the given project file and not the other
+  files in its directory (e.g. a shadow-cljs.edn or GitHub workflows), which would otherwise be
+  committed to the project's PR. A pom.xml isn't skipped: only one tracked by git is left after
+  `mvn-scan` (see `remove-generated-pom`), and it should be kept in step with the project file.
+  Each type needs its own `--skip` option: antq validates the whole option value against the
+  known types before splitting it on `:`, so `--skip=boot:gradle` is rejected."
   [full-path]
-  (if (= (fs/file-name full-path) "deps.edn")
-    "leiningen"
-    "clojure-cli"))
+  (let [own-type (if (= (fs/file-name full-path) "deps.edn") "clojure-cli" "leiningen")]
+    (sort (disj antq-project-types own-type "pom"))))
 
 (defn- antq-updates
   "The updates to run with antq for `file`, as [package version] pairs (a nil version means the
@@ -837,12 +876,17 @@
                             :as opts}]
 
   (log "Managing PRs")
+  ;; every changed file is committed to a project's PR, so changes made before (e.g. by an earlier
+  ;; step of the workflow) would end up in it
+  (when (workspace-changed? github-workspace)
+    (throw (ex-info (str "Not managing PRs, as files tracked by git have changed before updating any project, "
+                         "and those changes would be committed to the PRs. Make sure no earlier step changes them.")
+                    {:status (:out (git github-workspace "status" "--porcelain" "--untracked-files=no"))})))
   (let [open-prs (->> (-> (list-prs github-workspace) (json/parse-string csk/->kebab-case-keyword))
                       (map (juxt :head-ref-name :number))
                       (into {}))]
     ;; NOTE: this *must* be sequential, not parallel because of using the `git` CLI
     (doseq [file files]
-      ;; TODO check that target file is clean
       (let [skip (antq-skip (:full-path file))
             project-dir (-> file :full-path fs/parent str)]
 
@@ -862,7 +906,9 @@
                                :body (vuln-summary file alerts outdated)}
                               opts)]
           (case (pr-action {:open-pr? (some? existing-pr-number)
-                            :changed? (-> file :full-path file-changed-in-git?)})
+                            ;; the workspace was clean before this project's updates, and each
+                            ;; project's changes are committed or discarded, so any change is this project's
+                            :changed? (workspace-changed? github-workspace)})
             :open (open-pr (pr-opts))
             :update (update-pr existing-pr-number (pr-opts))
             :close (close-pr existing-pr-number (merge opts {:file (:project-path file) :branch branch}))
