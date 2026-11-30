@@ -42,8 +42,12 @@
 (defn- mock-git-ls-files [dir]
   (seq ["deps.edn" "foo/project.clj"]))
 
-(defn- mock-outdated-cmd [dir]
-  {:out (get-resource "outdated.json")})
+(defn- mock-outdated-cmd
+  "Like antq, names each report's file by the directory it was given joined with the file name."
+  [dir]
+  {:out (->> (json/parse-string (get-resource "outdated.json") true)
+             (map #(update % :file (fn [file] (str (fs/path dir file)))))
+             json/generate-string)})
 
 (defn mock-gh-api-dependabot-alerts [& opts]
   (get-resource "dependabot-alerts.json"))
@@ -69,6 +73,24 @@
         (is (not-empty (->> parsed keys (filter some?))))
         (is (not-empty (->> parsed (map second) (filter some?) (filter not-empty))))
         (is (not-empty (get parsed (:project-path file))))))))
+
+(deftest test-list-outdated-only-reports-the-project-file
+  (testing "antq's reports on other files in the project's directory aren't listed for the project"
+    (let [report (fn [name file] {:name name :file file :version "1" :latest-version "2"})
+          deps-edn {:full-path "/ws/foo/deps.edn" :project-path "foo/deps.edn"}
+          project-clj {:full-path "/ws/foo/project.clj" :project-path "foo/project.clj"}]
+      (with-redefs [babashka.process/sh bail
+                    clojure-dependabot/outdated-cmd
+                    (fn [dir]
+                      (is (= "/ws/foo" dir))
+                      {:out (json/generate-string
+                              [(report "a/deps" "/ws/foo/deps.edn")
+                               (report "b/lein" "/ws/foo/project.clj")
+                               (report "c/shadow" "/ws/foo/shadow-cljs.edn")
+                               (report "actions/checkout" "/ws/foo/.github/workflows/ci.yml")
+                               (report "d/local-root" "/ws/bar/deps.edn")])})]
+        (is (= {"foo/deps.edn" #{"a/deps"} "foo/project.clj" #{"b/lein"}}
+               (update-vals (list-outdated [deps-edn project-clj] {}) #(set (map :name %)))))))))
 
 (deftest severity-filtering
   (is (= (severities-above "critical") (seq ["critical"])))
@@ -143,6 +165,28 @@
        (finally
          (fs/delete-tree ~sym)))))
 
+(defn- workspace-changes
+  "A stub for `workspace-changed?`: the workspace is clean when PRs start being managed, and then
+  whether it has changed after each project's updates, in turn."
+  [& changed]
+  (let [answers (atom (cons false changed))]
+    (fn [_workspace]
+      (let [answer (first @answers)]
+        (swap! answers rest)
+        answer))))
+
+(deftest test-manage-prs-requires-clean-workspace
+  (testing "PRs aren't managed when tracked files have already changed, as they'd be committed to the PRs"
+    (let [calls (atom [])]
+      (with-redefs [babashka.process/sh bail
+                    clojure-dependabot/git (fn [_dir & args] (swap! calls conj (vec args)) {:out " M src/core.clj\n"})
+                    clojure-dependabot/list-prs (fn [& _] (swap! calls conj :list-prs) "[]")]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Not managing PRs"
+                              (with-out-str
+                                (#'clojure-dependabot/manage-prs [] {} [{:full-path "/ws/deps.edn" :project-path "deps.edn"}]
+                                                                 {:github-workspace "/ws"})))))
+      (is (not-any? #{:list-prs} @calls) "nothing is done"))))
+
 (deftest test-manage-prs-runs-antq-updates
   (testing "each update is run with antq in the project's directory, not on the project file"
     (with-temp-dir [workspace]
@@ -155,11 +199,12 @@
         (with-redefs [babashka.process/sh bail
                       clojure-dependabot/list-prs (constantly "[]")
                       clojure-dependabot/antq-update (fn [& args] (swap! calls conj (vec args)))
-                      clojure-dependabot/file-changed-in-git? (constantly false)]
+                      clojure-dependabot/workspace-changed? (workspace-changes false)]
           (#'clojure-dependabot/manage-prs alerts outdated [file] {:security-updates-only false}))
-        (is (= [[project-dir "foo/bar" nil "leiningen"]
-                [project-dir "baz/quux" "1.0.0" "leiningen"]]
-               @calls))))))
+        (let [skip (#'clojure-dependabot/antq-skip (:full-path file))]
+          (is (= [[project-dir "foo/bar" nil skip]
+                  [project-dir "baz/quux" "1.0.0" skip]]
+                 @calls)))))))
 
 (deftest test-antq-cmd
   (testing "antq is pointed at the project, but run from an empty directory so the project's deps.edn isn't merged in"
@@ -189,7 +234,7 @@
                                                                  (when (= "foo/bar" package)
                                                                    (throw (ex-info "Process erred" {:err "upgrade failed"}))))
                                 clojure-dependabot/vuln-summary (constantly "body")
-                                clojure-dependabot/file-changed-in-git? (constantly true)
+                                clojure-dependabot/workspace-changed? (workspace-changes true)
                                 clojure-dependabot/open-pr (fn [{:keys [file]}] (swap! calls conj [:open file]))]
                     (#'clojure-dependabot/manage-prs alerts outdated [file] {:security-updates-only false})))]
         (is (= [[:update "foo/bar"] [:update "baz/quux"] [:open "foo/deps.edn"]] @calls))
@@ -204,8 +249,20 @@
 
 (deftest test-antq-skip
   (let [antq-skip #'clojure-dependabot/antq-skip]
-    (is (= "leiningen" (antq-skip "/ws/foo/deps.edn")))
-    (is (= "clojure-cli" (antq-skip "/ws/foo/project.clj")))))
+    (testing "every other project type is skipped, so only the project file and its pom.xml are updated"
+      (is (= ["babashka" "boot" "circle-ci" "github-action" "gradle" "leiningen" "shadow-cljs"]
+             (antq-skip "/ws/foo/deps.edn")))
+      (is (= ["babashka" "boot" "circle-ci" "clojure-cli" "github-action" "gradle" "shadow-cljs"]
+             (antq-skip "/ws/foo/project.clj"))))))
+
+(deftest test-antq-update
+  (testing "each skipped project type is its own --skip option, as antq rejects `--skip=a:b`"
+    (with-temp-dir [project-dir]
+      (let [calls (atom [])]
+        (with-redefs [clojure-dependabot/sh (fn [& args] (swap! calls conj (vec args)) {:out ""})]
+          (#'clojure-dependabot/antq-update project-dir "foo/bar" "1.0.0" ["boot" "gradle"]))
+        (is (= [["--directory" project-dir "--upgrade" "--force" "--focus=foo/bar@1.0.0" "--skip=boot" "--skip=gradle"]]
+               (map #(drop 7 %) @calls)))))))
 
 (deftest test-antq-updates
   (let [antq-updates #'clojure-dependabot/antq-updates
@@ -290,7 +347,7 @@
                       clojure-dependabot/list-prs (constantly (json/generate-string [{:number 7 :headRefName (pr-branch "b/deps.edn")}]))
                       clojure-dependabot/antq-update (constantly nil)
                       clojure-dependabot/vuln-summary (constantly "body")
-                      clojure-dependabot/file-changed-in-git? #(= % (:full-path many-alerts))
+                      clojure-dependabot/workspace-changed? (workspace-changes true false)
                       clojure-dependabot/open-pr (fn [{:keys [file]}] (swap! calls conj [:open file]))
                       clojure-dependabot/close-pr (fn [number _opts] (swap! calls conj [:close number]))]
           (#'clojure-dependabot/manage-prs alerts {} [many-alerts no-alerts] {:security-updates-only true}))
@@ -472,6 +529,67 @@
         (is (= "" (git! work "status" "--porcelain")))
         (is (= [["gh" "pr" "create"]] (map #(subvec % 0 3) gh-calls)))
         (is (not (str/includes? out "::warning::")))))))
+
+(defn- add-local-root-dep!
+  "Commits a second project, `lib/deps.edn`, to `main` on origin, and leaves an uncommitted update to
+  it in `work`, as when updating a project with a `:local/root` dependency on it."
+  [work]
+  (fs/create-dirs (fs/path work "lib"))
+  (spit (str (fs/path work "lib" "deps.edn")) "{:deps {foo/bar {:mvn/version \"1\"}}}\n")
+  (git! work "add" "lib/deps.edn")
+  (git! work "-c" "commit.gpgsign=false" "commit" "-q" "-m" "add lib" "--" "lib/deps.edn")
+  (git! work "push" "-q" "origin" "main")
+  (spit (str (fs/path work "lib" "deps.edn")) "{:deps {foo/bar {:mvn/version \"3\"}}}\n"))
+
+(deftest test-open-pr-commits-every-changed-file
+  (testing "every changed file is committed to the PR, not only the project file"
+    (with-temp-dir [root]
+      (let [{:keys [origin work]} (init-repo-with-pr-branch root)
+            _ (delete-remote-pr-branch! origin)
+            _ (add-local-root-dep! work)
+            _ (spit (str (fs/path work "untracked.txt")) "not committed")
+            _ (open-pr! work)]
+        (is (= "{:deps {foo/bar {:mvn/version \"3\"}}}"
+               (git! origin "show" (str branch ":deps.edn"))))
+        (is (= "{:deps {foo/bar {:mvn/version \"3\"}}}"
+               (git! origin "show" (str branch ":lib/deps.edn"))))
+        (is (= "deps.edn\nlib/deps.edn" (git! origin "diff" "--name-only" "main" branch))
+            "untracked files aren't committed")
+        (is (= "main" (git! work "branch" "--show-current")))
+        (is (= "?? untracked.txt" (git! work "status" "--porcelain")))))))
+
+(deftest test-update-pr-commits-every-changed-file
+  (testing "every changed file is committed when updating a PR"
+    (with-temp-dir [root]
+      (let [{:keys [origin work]} (init-repo-with-pr-branch root)
+            _ (add-local-root-dep! work)
+            _ (update-pr! work)]
+        (is (= "deps.edn\nlib/deps.edn" (git! origin "diff" "--name-only" "main" branch)))
+        (is (= "" (git! work "status" "--porcelain")))))))
+
+(deftest test-skipped-pr-discards-every-changed-file
+  (testing "when the PR branch has someone else's commits, every changed file is discarded, so it
+           isn't committed to another project's PR"
+    (with-temp-dir [root]
+      (let [{:keys [origin work]} (init-repo-with-pr-branch root)
+            _ (add-local-root-dep! work)
+            _ (push-foreign-commit! root origin)]
+        (open-pr! work)
+        (is (= "" (git! work "status" "--porcelain")) "skipped when opening a PR")
+        (spit (str (fs/path work "deps.edn")) "{:deps {foo/bar {:mvn/version \"3\"}}}\n")
+        (spit (str (fs/path work "lib" "deps.edn")) "{:deps {foo/bar {:mvn/version \"3\"}}}\n")
+        (update-pr! work)
+        (is (= "" (git! work "status" "--porcelain")) "skipped when updating a PR")))))
+
+(deftest test-workspace-changed?
+  (with-temp-dir [root]
+    (let [{:keys [work]} (init-repo-with-pr-branch root)
+          changed? #(#'clojure-dependabot/workspace-changed? (str work))]
+      (is (changed?) "a tracked file has changed")
+      (git! work "restore" "--" ".")
+      (is (not (changed?)))
+      (spit (str (fs/path work "untracked.txt")) "x")
+      (is (not (changed?)) "untracked files are ignored"))))
 
 (deftest test-update-pr-deleted-branch
   (testing "a PR whose branch was deleted from origin has it pushed again"
@@ -694,9 +812,11 @@
       (is (= [["/ws/clj" ["clojure" "-X:deps" "mvn-pom"]]
               [nil ["gh" "api" "--method" "POST" "-H" "Accept: application/vnd.github+json"
                     "/repos/owner/repo/dependency-graph/snapshots" "--input" "-"]]
+              ["/ws/clj" ["git" "ls-files" "--" "pom.xml"]]
               ["/ws/lein" ["lein" "pom"]]
               [nil ["gh" "api" "--method" "POST" "-H" "Accept: application/vnd.github+json"
-                    "/repos/owner/repo/dependency-graph/snapshots" "--input" "-"]]]
+                    "/repos/owner/repo/dependency-graph/snapshots" "--input" "-"]]
+              ["/ws/lein" ["git" "ls-files" "--" "pom.xml"]]]
              @calls))
       (is (= [["clj/deps.edn"] ["lein/project.clj"]] (map #(keys (get % "manifests")) @submitted)))
       (is (= [{"source_location" "clj/deps.edn"} {"source_location" "lein/project.clj"}]
@@ -730,3 +850,26 @@
       (testing "the generated pom.xml is deleted even when submitting fails"
         (is (thrown? Exception (scan! (fn [& _] (throw (ex-info "submit failed" {}))))))
         (is (not (fs/exists? pom)))))))
+
+(deftest test-mvn-scan-restores-tracked-pom
+  (testing "a pom.xml tracked by git is restored rather than deleted, so its deletion isn't committed to a PR"
+    (with-temp-dir [workspace]
+      (let [pom (fs/path workspace "pom.xml")
+            file {:full-path (str (fs/path workspace "deps.edn")) :project-path "deps.edn"}
+            real-sh @#'clojure-dependabot/sh]
+        (git! workspace "init" "-q")
+        (spit (str pom) "<project>original</project>")
+        (git! workspace "add" "pom.xml")
+        (git! workspace "-c" "user.name=test" "-c" "user.email=test@example.com" "-c" "commit.gpgsign=false"
+              "commit" "-q" "-m" "add pom")
+        (with-redefs [clojure-dependabot/sh (fn [opts & args]
+                                              (if (= ["clojure" "-X:deps" "mvn-pom"] args)
+                                                (do (spit (str pom) "<project>generated</project>") {:out ""})
+                                                (apply real-sh opts args)))
+                      clojure-dependabot/mvn-tree (fn [_dir]
+                                                    (is (= "<project>generated</project>" (slurp (str pom))))
+                                                    {:text "" :json {}})
+                      clojure-dependabot/submit-snapshot noop]
+          (with-out-str (#'clojure-dependabot/mvn-scan [file] {})))
+        (is (= "<project>original</project>" (slurp (str pom))))
+        (is (= "" (git! workspace "status" "--porcelain")))))))
