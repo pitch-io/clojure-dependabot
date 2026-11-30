@@ -762,14 +762,20 @@
   nil)
 
 (defn- close-pr
-  [number {:keys [github-workspace]}]
+  "Closes PR `number` and deletes its branch, unless the branch has commits not made by
+  clojure-dependabot, in which case the PR is left open so those commits aren't lost."
+  [number {:keys [branch file github-workspace]}]
   {:pre [(s/assert number? number)]}
 
-  (log "Closing PR" number)
-  (gh github-workspace "pr" "close"
-      "--delete-branch"
-      "--comment" "The most recent scan indicates that this PR is no longer needed."
-      number)
+  (if (= :skip (fetch-branch-plan github-workspace branch file))
+    (warn "Not closing PR" number "although it is no longer needed, because branch" branch
+          "has commits not made by clojure-dependabot. Close the PR manually if it isn't needed.")
+    (do
+      (log "Closing PR" number)
+      (gh github-workspace "pr" "close"
+          "--delete-branch"
+          "--comment" "The most recent scan indicates that this PR is no longer needed."
+          number)))
   nil)
 
 (defn- file-changed-in-git?
@@ -841,7 +847,7 @@
                             :changed? (-> file :full-path file-changed-in-git?)})
             :open (open-pr (pr-opts))
             :update (update-pr existing-pr-number (pr-opts))
-            :close (close-pr existing-pr-number opts)
+            :close (close-pr existing-pr-number (merge opts {:file (:project-path file) :branch branch}))
             :none (log "No updates for" (:project-path file) "- no PR needed")))))))
 
 (defn- git-cleanup [{:keys [github-ref github-workspace directory]}]

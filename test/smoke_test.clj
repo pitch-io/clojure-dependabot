@@ -451,6 +451,29 @@
         (is (= "" (git! work "status" "--porcelain")))
         (is (= [["gh" "pr" "edit" 7]] (map #(subvec % 0 4) gh-calls)))))))
 
+(defn- close-pr! [work & opts]
+  (apply run-with-stubbed-gh! #(#'clojure-dependabot/close-pr 7 %) work opts))
+
+(deftest test-close-pr
+  (testing "a PR whose branch only has the bot's commit is closed and its branch deleted"
+    (with-temp-dir [root]
+      (let [{:keys [work]} (init-repo-with-pr-branch root)
+            {:keys [gh-calls out]} (close-pr! work)]
+        (is (= [["gh" "pr" "close" "--delete-branch"]] (map #(subvec % 0 4) gh-calls)))
+        (is (= 7 (last (first gh-calls))) "the PR is closed by number")
+        (is (not (str/includes? out "::warning::")))))))
+
+(deftest test-close-pr-keeps-branches-with-other-commits
+  (testing "a PR whose branch has someone else's commit is left open, and its branch kept"
+    (with-temp-dir [root]
+      (let [{:keys [origin work]} (init-repo-with-pr-branch root)
+            human-head (push-foreign-commit! root origin)
+            {:keys [gh-calls out]} (close-pr! work)]
+        (is (= [] gh-calls) "the PR is not closed")
+        (is (= human-head (remote-pr-head origin)) "the branch and its commit are kept")
+        (is (str/includes? out "::warning::Not closing PR 7"))
+        (is (= "main" (git! work "branch" "--show-current")))))))
+
 (defn- with-stubbed-git
   "Calls `f` with git, git-ok?, and `gh` stubbed, and returns the git and gh calls made, in
   order, plus everything logged. The PR branch's tip, if it exists, is the bot's own commit.
