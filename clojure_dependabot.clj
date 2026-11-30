@@ -543,10 +543,27 @@
     (do
       (spit github-step-summary (vuln-summary file alerts outdated) :append true))))
 
+(def ^:private antq-working-dir
+  "An empty directory antq is run from, shared by all antq runs so the Clojure CLI's classpath
+  cache is reused."
+  (delay (str (fs/create-temp-dir {:prefix "clojure-dependabot-antq-"}))))
+
+(defn- antq-cmd
+  "The command and process options to run antq on the project in `project-dir`.
+
+  antq isn't run from `project-dir`, as the Clojure CLI would then merge in the project's deps.edn
+  and resolve its dependencies too, which may need private repositories or `:local/root` deps,
+  and can override the versions of antq's own dependencies. antq always also scans its working
+  directory (`--directory` adds to the default of `.`), so it's run from an empty directory."
+  [project-dir & args]
+  (concat [{:dir @antq-working-dir}
+           "clojure" "-Sdeps" deps-edn "-M" "-m" "antq.core"
+           "--directory" project-dir]
+          args))
+
 ;; TODO figure out if there's a way to set the SLF4J logging level for antq to INFO and not DEBUG
 (defn- outdated-cmd [dir]
-  (proc/sh {:dir dir}
-           "clojure" "-Sdeps" deps-edn "-M" "-m" "antq.core" "--reporter=json"))
+  (apply proc/sh (antq-cmd dir "--reporter=json")))
 
 (defn- strip-debug-lines [string]
   (->> (str/split string #"\n")
@@ -624,16 +641,12 @@
 (defn- antq-update [dir package version skip]
   {:pre [(s/assert fs/directory? dir)]}
   (log "Updating" (pr-str package) "in" (pr-str dir))
-  (-> (sh {:dir dir}
-          "clojure"
-          "-Sdeps" deps-edn
-          "-M"
-          "-m" "antq.core"
-          "--upgrade"
-          "--force"
-          "--directory" dir
-          (str "--focus=" package (if (and (some? version) (not-empty version)) (str "@" version) ""))
-          (str "--skip=" skip))
+  ;; `sh` throws if antq couldn't upgrade the package, as it then exits with 1
+  (-> (apply sh (antq-cmd dir
+                          "--upgrade"
+                          "--force"
+                          (str "--focus=" package (if (and (some? version) (not-empty version)) (str "@" version) ""))
+                          (str "--skip=" skip)))
       :out))
 
 (defn- list-prs [github-workspace]
@@ -835,7 +848,12 @@
 
         (doseq [[package version] (antq-updates file alerts outdated security-updates-only)]
           ;; TODO do all the updates at once with multiple --focus calls
-          (antq-update project-dir package version skip))
+          ;; one update failing shouldn't stop the other updates, or the other projects' PRs
+          (try
+            (antq-update project-dir package version skip)
+            (catch clojure.lang.ExceptionInfo e
+              (warn "Could not update" package "in" (:project-path file) "with antq, skipping it.")
+              (log (-> e ex-data :err str strip-debug-lines)))))
 
         (let [branch (pr-branch (:project-path file))
               existing-pr-number (get open-prs branch)
