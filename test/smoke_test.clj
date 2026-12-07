@@ -326,7 +326,7 @@
 
 (deftest test-gh-pr-create-args
   (let [gh-pr-create-args #'clojure-dependabot/gh-pr-create-args
-        opts {:file "deps.edn" :body "body" :main-branch "main"}
+        opts {:file "deps.edn" :body "body" :base-branch "main"}
         base ["pr" "create" "--base" "main" "--title" (pr-title "deps.edn") "--body" "body"]]
     (is (= base (gh-pr-create-args opts)))
     (is (= base (gh-pr-create-args (assoc opts :reviewers [] :labels []))) "empty lists are left out")
@@ -357,7 +357,7 @@
   {:file "deps.edn"
    :branch branch
    :body "body"
-   :main-branch "main"
+   :base-branch "main"
    :github-ref "refs/heads/main"
    :github-repository "owner/repo"
    :github-workspace "/workspace"})
@@ -885,3 +885,11 @@
         row (re-find #"<tbody><tr>.*?</tr>" html)]
     (is (= 6 (count (re-seq #"<td>" row))) "every column gets a cell, even without a CVE")
     (is (str/includes? row "<td></td><td>1.2.3</td>") "the empty CVE cell keeps \"Patched In\" in its column")))
+
+(deftest test-check-on-default-branch
+  (let [check-on-default-branch #'clojure-dependabot/check-on-default-branch]
+    (is (= "master" (check-on-default-branch "refs/heads/master" "master")))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"must run on the default branch \(master\)"
+                          (check-on-default-branch "refs/heads/feature" "master")))
+    (is (thrown? clojure.lang.ExceptionInfo (check-on-default-branch "refs/pull/1/merge" "master"))
+        "a ref that isn't a branch is rejected too")))

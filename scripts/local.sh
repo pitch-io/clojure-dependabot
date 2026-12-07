@@ -50,13 +50,6 @@ if [[ -z "${GITHUB_SHA:-}" ]]; then
     GITHUB_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
 fi
 
-# the remote's default branch, falling back to main if origin/HEAD isn't known locally
-if [[ -z "${INPUT_MAIN_BRANCH:-}" ]]; then
-    INPUT_MAIN_BRANCH="$(git -C "$GITHUB_WORKSPACE" symbolic-ref --quiet --short refs/remotes/origin/HEAD || true)"
-    INPUT_MAIN_BRANCH="${INPUT_MAIN_BRANCH#origin/}"
-    INPUT_MAIN_BRANCH="${INPUT_MAIN_BRANCH:-main}"
-fi
-
 export GITHUB_PAT="${GITHUB_PAT:?'env var not set'}"
 export GITHUB_TOKEN="${GITHUB_TOKEN:?'env var not set'}"
 export GITHUB_WORKSPACE
@@ -70,7 +63,6 @@ export INPUT_IGNORE_DEPENDENCIES="${INPUT_IGNORE_DEPENDENCIES:-}"
 export INPUT_INCLUDE_SUBDIRECTORIES="${INPUT_INCLUDE_SUBDIRECTORIES:-true}"
 export INPUT_LABELS="${INPUT_LABELS:-}"
 export INPUT_LOCAL_DEPENDENCIES="${INPUT_LOCAL_DEPENDENCIES:-}"
-export INPUT_MAIN_BRANCH
 export INPUT_REVIEWERS="${INPUT_REVIEWERS:-}"
 export INPUT_SECURITY_UPDATES_ONLY="${INPUT_SECURITY_UPDATES_ONLY:-false}"
 export INPUT_SEVERITY="${INPUT_SEVERITY:-low}"

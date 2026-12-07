@@ -41,10 +41,6 @@ inputs:
       <relative_path>:<group_id>:<artifact_id>:<version>:<packaging>
     required: false
     default: ''
-  main_branch:
-    description: 'The branch into which you want your code merged.'
-    required: false
-    default: 'main'
   reviewers:
     description: 'Add reviewers to the pull-requests. Separate items by comma.'
     required: false
