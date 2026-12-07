@@ -518,13 +518,11 @@
                           [:td (-> alert :dependency :package :name)]
                           [:td (-> alert :security-advisory :severity)]
                           (let [ghsa (-> alert :security-advisory :ghsa-id)]
-                            (if (some? ghsa)
-                              [:td [:a {:href (str "https://github.com/advisories/" ghsa)} ghsa]]
-                              ""))
+                            [:td (when (some? ghsa)
+                                   [:a {:href (str "https://github.com/advisories/" ghsa)} ghsa])])
                           (let [cve (-> alert :security-advisory :cve-id)]
-                            (if (some? cve)
-                              [:td [:a {:href (str "https://nvd.nist.gov/vuln/detail/" cve)} cve]]
-                              ""))
+                            [:td (when (some? cve)
+                                   [:a {:href (str "https://nvd.nist.gov/vuln/detail/" cve)} cve])])
                           [:td (-> alert :security-vulnerability :first-patched-version :identifier)]])]]
               "\n\n"
               [:details

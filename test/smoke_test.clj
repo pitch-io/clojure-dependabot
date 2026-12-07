@@ -873,3 +873,15 @@
           (with-out-str (#'clojure-dependabot/mvn-scan [file] {})))
         (is (= "<project>original</project>" (slurp (str pom))))
         (is (= "" (git! workspace "status" "--porcelain")))))))
+
+(deftest test-vuln-summary-keeps-columns-without-cve
+  (let [vuln-summary #'clojure-dependabot/vuln-summary
+        alert {:number 1
+               :html-url "https://example.com/1"
+               :dependency {:manifest-path "deps.edn" :package {:name "foo:bar"}}
+               :security-advisory {:severity "high" :ghsa-id "GHSA-xxxx-xxxx-xxxx" :cve-id nil}
+               :security-vulnerability {:first-patched-version {:identifier "1.2.3"}}}
+        html (vuln-summary {:project-path "deps.edn" :dep-tree {:text ""}} [alert] nil)
+        row (re-find #"<tbody><tr>.*?</tr>" html)]
+    (is (= 6 (count (re-seq #"<td>" row))) "every column gets a cell, even without a CVE")
+    (is (str/includes? row "<td></td><td>1.2.3</td>") "the empty CVE cell keeps \"Patched In\" in its column")))
