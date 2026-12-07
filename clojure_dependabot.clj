@@ -153,14 +153,42 @@
   (apply sh {:dir dir} "gh" args))
 
 (defn- scan-root
-  "The absolute directory to scan: `directory` (relative to the workspace) within `github-workspace`."
+  "The absolute directory to scan: `directory` (relative to the workspace) within `github-workspace`.
+  Normalized, so it can be compared with other paths even if `directory` is e.g. `./sub` or `sub/..`."
   [github-workspace directory]
-  (->> (cons github-workspace
-             (if (and (some? directory) (not-empty directory))
-               [directory]
-               []))
-       (apply fs/file)
-       str))
+  (-> (if (not-empty directory)
+        (fs/path github-workspace directory)
+        (fs/path github-workspace))
+      fs/absolutize
+      fs/normalize
+      str))
+
+(defn- find-repo-root
+  "The root of the git repository containing `dir`: the closest directory, from `dir` up, with a
+  `.git` (a directory, or a file in a worktree or submodule). Found without running git, as git
+  refuses to run in a repository owned by another user until `configure-git` marks it as safe."
+  [dir]
+  (loop [d (-> dir fs/absolutize fs/normalize)]
+    (cond
+      (nil? d) nil
+      (fs/exists? (fs/path d ".git")) (str d)
+      :else (recur (fs/parent d)))))
+
+(defn- resolve-workspace
+  "Makes the git repository containing the directory to scan the workspace, with `directory`
+  relative to it. `GITHUB_WORKSPACE` isn't always the repository: actions/checkout's `path` option
+  checks it out into a subdirectory. git and gh must run in the repository, and the paths git
+  lists (relative to its root) are only right when joined with it."
+  [{:keys [github-workspace directory] :as opts}]
+  (let [scan-dir (scan-root github-workspace directory)
+        repo-root (find-repo-root scan-dir)]
+    (when-not repo-root
+      (throw (ex-info (str "The directory to scan (" scan-dir ") is not in a git repository. "
+                           "Check the directory input, and that the repository has been checked out.")
+                      {:github-workspace github-workspace :directory directory})))
+    (assoc opts
+           :github-workspace repo-root
+           :directory (str (fs/relativize repo-root scan-dir)))))
 
 (defn- strict-parse-bool [x]
   (let [bool (parse-boolean x)]
@@ -939,14 +967,18 @@
 (defn main [& args]
   (when (or (some? args) (not-empty args))
     (throw (ex-info "CLI arguments are not permitted" {:args args})))
-  (let [opts (parse-opts)
+  (let [opts (try
+               (resolve-workspace (parse-opts))
+               (catch clojure.lang.ExceptionInfo e
+                 (bail (ex-message e))))
+        ;; first, as git refuses to run in the repository until it's marked as safe
+        _ (configure-git (:github-workspace opts))
         ;; checked before anything else, so running on another branch fails before the slow scan
         base-branch (try
                       (check-on-default-branch (:github-ref opts) (default-branch opts))
                       (catch clojure.lang.ExceptionInfo e
                         (bail (ex-message e))))
         opts (assoc opts :base-branch base-branch)]
-    (configure-git (:github-workspace opts))
 
     (let [deps-edn-files (list-files "deps.edn" opts)
           project-clj-files (list-files "project.clj" opts)
