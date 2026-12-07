@@ -184,6 +184,19 @@
   [ref]
   (str/replace-first ref #"^refs/heads/" ""))
 
+(defn- check-on-default-branch
+  "Returns the branch being scanned (`github-ref`) if it is the repository's `default-branch`, and
+  throws otherwise. Dependabot alerts only cover the default branch, so updates made from them only
+  apply to it, and it is the branch PR branches are made from and PRs are opened against.
+  See https://docs.github.com/en/code-security/concepts/supply-chain-security/dependabot-alerts"
+  [github-ref default-branch]
+  (let [scanned-branch (ref->branch github-ref)]
+    (if (= scanned-branch default-branch)
+      scanned-branch
+      (throw (ex-info (str "clojure-dependabot must run on the default branch (" default-branch "), "
+                           "but it is running on " github-ref ", as Dependabot alerts only cover the default branch.")
+                      {:github-ref github-ref :default-branch default-branch})))))
+
 (defn- gh-package->antq-name
   "GitHub names Maven packages `group:artifact`, while antq (and its `--focus`
   option) names them `group/artifact`."
@@ -668,6 +681,11 @@
                        (map #(str "--skip=" %) skip)))
       :out))
 
+(defn- default-branch [{:keys [github-workspace github-repository]}]
+  (-> (gh github-workspace "repo" "view" github-repository "--json" "defaultBranchRef" "--jq" ".defaultBranchRef.name")
+      :out
+      str/trim))
+
 (defn- list-prs [github-workspace]
   (-> (gh github-workspace "pr" "list" "--state" "open" "--limit" "1000" "--json" "number,headRefName")
       :out))
@@ -714,9 +732,9 @@
                   :bot-tip? (and remote-branch? (bot-commit? github-workspace "FETCH_HEAD" file))})))
 
 (defn- gh-pr-create-args
-  [{:keys [file body reviewers labels main-branch]}]
+  [{:keys [file body reviewers labels base-branch]}]
   (concat ["pr" "create"
-           "--base" main-branch
+           "--base" base-branch
            "--title" (pr-title file)
            "--body" body]
           (when (seq reviewers)
@@ -746,11 +764,10 @@
   (git github-workspace "restore" "--" "."))
 
 (defn- open-pr
-  [{:keys [file branch github-ref github-workspace] :as opts}]
+  [{:keys [file branch base-branch github-workspace] :as opts}]
 
   (log "Opening a PR for" file)
-  (let [base-branch (ref->branch github-ref)
-        plan (fetch-branch-plan github-workspace branch file)]
+  (let [plan (fetch-branch-plan github-workspace branch file)]
     (if (= :skip plan)
       (do
         (warn "Not opening a PR for" file "because branch" branch "already exists and has commits"
@@ -786,12 +803,11 @@
                       "Alternatively, close this PR and delete its branch, and a new PR will be opened on the next run."))))
 
 (defn- update-pr
-  [number {:keys [branch file body github-ref github-workspace] :as opts}]
+  [number {:keys [branch file body base-branch github-workspace] :as opts}]
 
   (log "Updating PR" number)
 
-  (let [base-branch (ref->branch github-ref)
-        plan (fetch-branch-plan github-workspace branch file)]
+  (let [plan (fetch-branch-plan github-workspace branch file)]
     (if (= :skip plan)
       (do
         (log "Skipping update of PR" number "because branch" branch "has commits not made by clojure-dependabot")
@@ -922,7 +938,13 @@
 (defn main [& args]
   (when (or (some? args) (not-empty args))
     (throw (ex-info "CLI arguments are not permitted" {:args args})))
-  (let [opts (parse-opts)]
+  (let [opts (parse-opts)
+        ;; checked before anything else, so running on another branch fails before the slow scan
+        base-branch (try
+                      (check-on-default-branch (:github-ref opts) (default-branch opts))
+                      (catch clojure.lang.ExceptionInfo e
+                        (bail (ex-message e))))
+        opts (assoc opts :base-branch base-branch)]
     (configure-git (:github-workspace opts))
 
     (let [deps-edn-files (list-files "deps.edn" opts)
