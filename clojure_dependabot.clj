@@ -667,7 +667,8 @@
                                 (get acc file #{})
                                 reports)))
                {})
-       (filter #(and (some? %) (not-empty %)))
+       ;; projects without outdated dependencies are left out
+       (filter #(seq (val %)))
        (into {})))
 
 (defn- antq-update [dir package version skip]
