@@ -92,6 +92,20 @@
         (is (= {"foo/deps.edn" #{"a/deps"} "foo/project.clj" #{"b/lein"}}
                (update-vals (list-outdated [deps-edn project-clj] {}) #(set (map :name %)))))))))
 
+(deftest test-list-outdated-leaves-out-up-to-date-projects
+  (let [deps-edn {:full-path "/ws/foo/deps.edn" :project-path "foo/deps.edn"}
+        project-clj {:full-path "/ws/foo/project.clj" :project-path "foo/project.clj"}]
+    (with-redefs [babashka.process/sh bail
+                  clojure-dependabot/outdated-cmd
+                  (fn [_] {:out (json/generate-string
+                                  [{:name "a/deps" :file "/ws/foo/deps.edn" :version "1" :latest-version "2"}
+                                   {:name "b/ignored" :file "/ws/foo/project.clj" :version "1" :latest-version "2"}])})]
+      (is (= ["foo/deps.edn"]
+             (keys (list-outdated [deps-edn project-clj]
+                                  {:ignore-dependencies [{:group-id "b" :artifact-id "ignored"}]})))
+          "a project whose only outdated dependency is ignored is left out")
+      (is (= {} (list-outdated [project-clj] {:ignore-dependencies [{:group-id "b" :artifact-id "ignored"}]}))))))
+
 (deftest severity-filtering
   (is (= (severities-above "critical") (seq ["critical"])))
   (is (= (severities-above "high") (seq ["critical" "high"])))
@@ -893,3 +907,56 @@
                           (check-on-default-branch "refs/heads/feature" "master")))
     (is (thrown? clojure.lang.ExceptionInfo (check-on-default-branch "refs/pull/1/merge" "master"))
         "a ref that isn't a branch is rejected too")))
+
+(defn- init-nested-repo!
+  "A git repository at `root`/repo (as actions/checkout's `path: repo` makes), with project files
+  at its root and in `sub`. Returns the repository's path."
+  [root]
+  (let [repo (fs/path root "repo")]
+    (fs/create-dirs (fs/path repo "sub"))
+    (git! root "init" "-q" (str repo))
+    (spit (str (fs/path repo "deps.edn")) "{}")
+    (spit (str (fs/path repo "sub" "deps.edn")) "{}")
+    (git! repo "add" ".")
+    (str repo)))
+
+(deftest test-scan-root
+  (let [scan-root #'clojure-dependabot/scan-root]
+    (is (= "/ws" (scan-root "/ws" nil)))
+    (is (= "/ws" (scan-root "/ws" "")))
+    (is (= "/ws/sub" (scan-root "/ws" "./sub/")) "normalized")
+    (is (= "/ws/sub" (scan-root "/ws" "other/../sub")))))
+
+(deftest test-resolve-workspace
+  (let [resolve-workspace #'clojure-dependabot/resolve-workspace]
+    (with-temp-dir [root]
+      (let [repo (init-nested-repo! root)]
+        (testing "the workspace is the repository"
+          (is (= {:github-workspace repo :directory "sub"}
+                 (resolve-workspace {:github-workspace repo :directory "sub"})))
+          (is (= {:github-workspace repo :directory ""}
+                 (resolve-workspace {:github-workspace repo}))))
+        (testing "the repository is checked out into a subdirectory of the workspace"
+          (is (= {:github-workspace repo :directory ""}
+                 (resolve-workspace {:github-workspace root :directory "repo"})))
+          (is (= {:github-workspace repo :directory "sub"}
+                 (resolve-workspace {:github-workspace root :directory "./repo/sub"}))))
+        (testing "a directory outside any repository"
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not in a git repository"
+                                (resolve-workspace {:github-workspace root}))))))))
+
+(deftest test-list-files
+  (let [list-files #'clojure-dependabot/list-files
+        resolve-workspace #'clojure-dependabot/resolve-workspace]
+    (with-temp-dir [root]
+      (let [repo (init-nested-repo! root)
+            listed (fn [opts]
+                     (set (map :full-path (list-files "deps.edn" (resolve-workspace opts)))))]
+        (testing "paths are joined with the repository, not the workspace it's checked out in"
+          (is (= #{(str (fs/path repo "deps.edn")) (str (fs/path repo "sub" "deps.edn"))}
+                 (listed {:github-workspace root :directory "repo" :include-subdirectories true}))))
+        (testing "without subdirectories, a directory that isn't normalized still finds its files"
+          (is (= #{(str (fs/path repo "sub" "deps.edn"))}
+                 (listed {:github-workspace repo :directory "./sub/" :include-subdirectories false})))
+          (is (= #{(str (fs/path repo "deps.edn"))}
+                 (listed {:github-workspace root :directory "repo/./" :include-subdirectories false}))))))))
