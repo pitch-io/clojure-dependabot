@@ -1123,6 +1123,42 @@
           (is (str/includes? (slurp summary) "<h1>deps.edn</h1>"))
           (is (not (str/includes? (slurp summary) "bb.edn"))))))))
 
+;; a task-only bb.edn whose dependencies are in a private Maven repo the action can't reach
+(deftest test-mvn-scan-bb-edn-unresolvable
+  (with-temp-dir [workspace]
+    (fs/create-dirs (fs/path workspace "tools/release"))
+    (spit (str (fs/path workspace "tools/release/bb.edn"))
+          (str "{:tasks {release {:extra-deps {com.acme/internal-cli {:mvn/version \"1.2.0\"}}\n"
+               "                  :task (exec 'acme.release/run)}}}"))
+    (let [files [{:full-path (str (fs/path workspace "tools/release/bb.edn")) :project-path "tools/release/bb.edn"}
+                 {:full-path "/ws/clj/deps.edn" :project-path "clj/deps.edn"}
+                 {:full-path "/ws/lein/project.clj" :project-path "lein/project.clj"}]
+          submitted (atom [])
+          scanned (atom nil)
+          out (with-redefs [babashka.process/sh bail
+                            clojure-dependabot/sh (fn [opts & args]
+                                                    (when (and (= ["clojure" "-X:deps" "mvn-pom"] args)
+                                                               (str/includes? (:dir opts) "clojure-dependabot-bb-edn-"))
+                                                      (throw (ex-info "Process erred"
+                                                                      {:err "Could not find artifact com.acme:internal-cli:jar:1.2.0\n"})))
+                                                    {:out ""})
+                            clojure-dependabot/mvn-tree (fn [_dir] {:text "tree" :json {:group-id "p" :artifact-id "p"}})
+                            clojure-dependabot/submit-snapshot (fn [snapshot _opts] (swap! submitted conj snapshot))]
+                (with-out-str (reset! scanned (#'clojure-dependabot/mvn-scan files {}))))]
+      (testing "the bb.edn is skipped with a warning naming it and the error"
+        (is (warned-about? out "tools/release/bb.edn"))
+        (is (str/includes? out "Could not find artifact com.acme:internal-cli")))
+      (testing "the projects after it are still scanned and submitted"
+        (is (= ["clj/deps.edn" "lein/project.clj"] (map #(-> % :manifests keys first) @submitted)))
+        (is (= [nil "tree" "tree"] (map #(-> % :dep-tree :text) @scanned))))
+      (testing "no snapshot is submitted for the bb.edn, so its last one isn't emptied"
+        (is (not-any? #(contains? (:manifests %) "tools/release/bb.edn") @submitted)))
+      (testing "the summary leaves out the bb.edn"
+        (let [summary (str (fs/path workspace "summary.html"))]
+          (with-out-str (#'clojure-dependabot/vuln-summaries [] nil @scanned {:github-step-summary summary}))
+          (is (str/includes? (slurp summary) "<h1>clj/deps.edn</h1>"))
+          (is (not (str/includes? (slurp summary) "bb.edn"))))))))
+
 (deftest test-vuln-summary-keeps-columns-without-cve
   (let [vuln-summary #'clojure-dependabot/vuln-summary
         alert {:number 1

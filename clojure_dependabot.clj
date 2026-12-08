@@ -622,18 +622,27 @@
   dependency tree (see `project-dep-tree` and `bb-edn-dep-tree`) as `:dep-tree`, so later steps
   don't need the pom.xml.
   A bb.edn without dependencies has a nil `:dep-tree`, and an empty snapshot is submitted for it,
-  so one submitted while it had dependencies is replaced."
+  so one submitted while it had dependencies is replaced.
+  A bb.edn whose dependencies can't be resolved (e.g. a task's are in a private repository) is
+  skipped with a warning, as many only have tasks and shouldn't stop the whole run. It also has a
+  nil `:dep-tree`, but no snapshot is submitted, so the last one stays rather than being emptied
+  by e.g. a repository that is briefly down."
   [files & {:as opts}]
   ;; TODO parallel ?
   (mapv
     (fn [{:keys [full-path project-path] :as file}]
       (log "Building the dependency tree for" project-path)
-      (let [dep-tree (if (bb-edn? full-path)
-                       (bb-edn-dep-tree full-path)
-                       (project-dep-tree full-path))
-            snapshot (dependency-snapshot file (:resolved dep-tree {}) opts)]
-        (log "Submitting to Dependabot API for" project-path)
-        (retry 2 (submit-snapshot snapshot opts))
+      (let [[ok? dep-tree] (if (bb-edn? full-path)
+                             (try
+                               [true (bb-edn-dep-tree full-path)]
+                               (catch Exception e
+                                 (warn "Could not resolve the dependencies of" project-path "- skipping it:"
+                                       (ex-message e) (some-> e ex-data :err str/trim))
+                                 [false nil]))
+                             [true (project-dep-tree full-path)])]
+        (when ok?
+          (log "Submitting to Dependabot API for" project-path)
+          (retry 2 (submit-snapshot (dependency-snapshot file (:resolved dep-tree {}) opts) opts)))
         (assoc file :dep-tree dep-tree)))
     files))
 
