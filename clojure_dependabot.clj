@@ -6,8 +6,10 @@
     [camel-snake-kebab.core :as csk]
     [cheshire.core :as json]
     [clj-yaml.core :as yaml]
+    [clojure.edn :as edn]
     [clojure.string :as str]
     [clojure.spec.alpha :as s]
+    [edamame.core :as edamame]
     [hiccup2.core :as h])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]
@@ -110,6 +112,15 @@
 
 (def deps-edn (-> *file* fs/parent (fs/path "bb.edn") str))
 
+(def ^:private project-types
+  "The project files that are scanned, each with the antq project type that updates it."
+  {"deps.edn" "clojure-cli"
+   "project.clj" "leiningen"
+   "bb.edn" "babashka"})
+
+(defn- bb-edn? [path]
+  (= "bb.edn" (str (fs/file-name path))))
+
 (defn- bail [msg]
   (println msg)
   (flush)
@@ -129,6 +140,11 @@
 (defn- log [& msg]
   ;; just a println for now, but has its own function so this can be changed later
   (apply println msg))
+
+(defn- warn
+  "Logs a message as a GitHub Actions warning annotation."
+  [& msg]
+  (log (str "::warning::" (str/join " " msg))))
 
 (defn- sh [& args]
   (let [data (apply proc/sh args)]
@@ -464,7 +480,7 @@
 (defn- dependency-snapshot
   "A dependency snapshot for the GitHub dependency submission API, with the project file (not the
   generated pom.xml) as the manifest, so Dependabot alerts name the project file."
-  [{:keys [project-path]} dep-tree {:keys [github-ref github-sha github-run-id]}]
+  [{:keys [project-path]} resolved {:keys [github-ref github-sha github-run-id]}]
   {:version 0
    :sha github-sha
    :ref github-ref
@@ -478,7 +494,7 @@
    :scanned (str (java.time.Instant/now))
    :manifests {project-path {:name project-path
                              :file {:source_location project-path}
-                             :resolved (snapshot-resolved dep-tree)}}})
+                             :resolved resolved}}})
 
 (defn- submit-snapshot
   [snapshot {:keys [github-repository github-token]}]
@@ -502,29 +518,132 @@
     (fs/delete-if-exists (fs/path dir "pom.xml"))
     (sh {:dir dir} "git" "restore" "--" "pom.xml")))
 
+(defn- project-dep-tree
+  "The Maven dependency tree (see `mvn-tree`) of the deps.edn or project.clj at `full-path`, from a
+  pom.xml generated next to it and removed afterwards (see `remove-generated-pom`), with the
+  snapshot's `:resolved` dependencies built from it."
+  [full-path]
+  (let [dir (-> full-path fs/parent str)]
+    (try
+      (if (= (fs/file-name full-path) "deps.edn")
+        (sh {:dir dir} "clojure" "-X:deps" "mvn-pom")
+        (sh {:dir dir} "lein" "pom"))
+      ;; the tree is built right after generating the pom.xml, as a directory with both a deps.edn
+      ;; and a project.clj generates both into the same pom.xml
+      (let [tree (mvn-tree dir)]
+        (assoc tree :resolved (snapshot-resolved (:json tree))))
+      (finally
+        (remove-generated-pom dir)))))
+
+(defn- read-bb-edn
+  "Reads a bb.edn. Not with `clojure.edn`, as tasks are code, which can have e.g. `#(...)` and regexes."
+  [path]
+  (edamame/parse-string (slurp (str path)) {:all true}))
+
+(defn- bb-edn->deps-edn
+  "A deps.edn with `deps`, dependencies of the bb.edn `bb-edn` in directory `dir`, and its Maven
+  repositories, to be written to another directory: `:local/root` paths, relative to `dir`, are
+  made absolute."
+  [bb-edn deps dir]
+  (-> (select-keys bb-edn [:mvn/repos :mvn/local-repo])
+      (assoc :deps (update-vals deps
+                                (fn [coord]
+                                  (cond-> coord
+                                    (:local/root coord)
+                                    (update :local/root #(-> (fs/path dir %) fs/absolutize fs/normalize str))))))))
+
+(defn- bb-edn-dep-sets
+  "The sets of dependencies a bb.edn's code runs with, each resolved on its own, as their versions
+  may differ: its `:deps`, and for each task with `:extra-deps`, its `:deps` with those, as the
+  task runs with both. Tasks with the same `:extra-deps` share a set. Each set has its `:deps`, a
+  `:label` for the summary, and whether only tasks use it (`:task?`). The libraries built into
+  babashka aren't included, as they can't be updated in the bb.edn."
+  [bb-edn]
+  (let [deps (or (:deps bb-edn) {})]
+    (concat
+      (when (seq deps)
+        [{:label ":deps" :deps deps :task? false}])
+      (->> (:tasks bb-edn)
+           (keep (fn [[task-name task]]
+                   ;; only symbols name tasks: keywords are options, e.g. `:requires` or `:init`
+                   (when (and (symbol? task-name) (map? task) (seq (:extra-deps task)))
+                     [task-name (:extra-deps task)])))
+           (group-by second)
+           (map (fn [[extra-deps tasks]]
+                  {:label (str ":extra-deps of " (str/join ", " (sort (map (comp str first) tasks))))
+                   :deps (merge deps extra-deps)
+                   :task? true}))
+           (sort-by :label)))))
+
+(defn- remove-clojure-dependency
+  "Removes the org.clojure/clojure dependency from a pom.xml generated by `clojure -X:deps mvn-pom`,
+  which adds the Clojure version of the CLI's root deps.edn to every project."
+  [pom]
+  (str/replace pom
+               #"(?s)\s*<dependency>\s*<groupId>org\.clojure</groupId>\s*<artifactId>clojure</artifactId>.*?</dependency>"
+               ""))
+
+(defn- deps-edn-tree
+  "The Maven dependency tree (see `mvn-tree`) of `deps-edn`, from a pom.xml generated in a temporary
+  directory, so a deps.edn next to the bb.edn and its pom.xml aren't mixed in. The Clojure CLI's
+  own Clojure dependency is removed, as babashka doesn't use it, unless `deps-edn` has it."
+  [deps-edn]
+  (let [dir (str (fs/create-temp-dir {:prefix "clojure-dependabot-bb-edn-"}))
+        pom (str (fs/path dir "pom.xml"))]
+    (try
+      (spit (str (fs/path dir "deps.edn")) (pr-str deps-edn))
+      (sh {:dir dir} "clojure" "-X:deps" "mvn-pom")
+      (when-not (contains? (:deps deps-edn) 'org.clojure/clojure)
+        (spit pom (remove-clojure-dependency (slurp pom))))
+      (mvn-tree dir)
+      (finally
+        (fs/delete-tree dir)))))
+
+(defn- bb-edn-dep-tree
+  "The dependency tree of the bb.edn at `full-path`, or nil if it has no dependencies (e.g. its
+  tasks have no `:extra-deps`): the text of each of its dependency sets' Maven dependency trees
+  (see `bb-edn-dep-sets`), and the snapshot's `:resolved` dependencies from all of them. A
+  dependency only tasks use has the `development` scope."
+  [full-path]
+  (let [bb-edn (read-bb-edn full-path)
+        trees (mapv (fn [{:keys [label deps task?]}]
+                      (let [tree (deps-edn-tree (bb-edn->deps-edn bb-edn deps (fs/parent full-path)))]
+                        {:text (str ";; " label "\n" (:text tree))
+                         :resolved (cond-> (snapshot-resolved (:json tree))
+                                     task? (update-vals #(assoc % :scope "development")))}))
+                    (bb-edn-dep-sets bb-edn))]
+    (when (seq trees)
+      {:text (str/join "\n" (map :text trees))
+       ;; a dependency in several sets is `runtime` if `:deps` has it (see `merge-resolved-dependency`)
+       :resolved (apply merge-with merge-resolved-dependency (map :resolved trees))})))
+
 (defn- mvn-scan
-  "Submits a dependency snapshot for each project, and returns `files` with each project's Maven
-  dependency tree (see `mvn-tree`) as `:dep-tree`, so later steps don't need the pom.xml."
+  "Submits a dependency snapshot for each project, and returns `files` with each project's
+  dependency tree (see `project-dep-tree` and `bb-edn-dep-tree`) as `:dep-tree`, so later steps
+  don't need the pom.xml.
+  A bb.edn without dependencies has a nil `:dep-tree`, and an empty snapshot is submitted for it,
+  so one submitted while it had dependencies is replaced.
+  A bb.edn whose dependencies can't be resolved (e.g. a task's are in a private repository) is
+  skipped with a warning, as many only have tasks and shouldn't stop the whole run. It also has a
+  nil `:dep-tree`, but no snapshot is submitted, so the last one stays rather than being emptied
+  by e.g. a repository that is briefly down."
   [files & {:as opts}]
   ;; TODO parallel ?
   (mapv
     (fn [{:keys [full-path project-path] :as file}]
-      (let [dir (-> full-path fs/parent str)
-            pom-gen (if (= (fs/file-name project-path) "deps.edn")
-                      #(sh {:dir %} "clojure" "-X:deps" "mvn-pom")
-                      #(sh {:dir %} "lein" "pom"))]
-        (log "Generating pom.xml for" project-path)
-        (try
-          (pom-gen dir)
-          ;; the tree is built right after generating the pom.xml, as a directory with both a deps.edn
-          ;; and a project.clj generates both into the same pom.xml
-          (let [dep-tree (mvn-tree dir)
-                snapshot (dependency-snapshot file (:json dep-tree) opts)]
-            (log "Submitting to Dependabot API for" project-path)
-            (retry 2 (submit-snapshot snapshot opts))
-            (assoc file :dep-tree dep-tree))
-          (finally
-            (remove-generated-pom dir)))))
+      (log "Building the dependency tree for" project-path)
+      (let [[ok? dep-tree] (if (bb-edn? full-path)
+                             (try
+                               [true (bb-edn-dep-tree full-path)]
+                               (catch Exception e
+                                 (warn "Could not resolve the dependencies of" project-path "- skipping it:"
+                                       (ex-message e) (some-> e ex-data :err str/trim))
+                                 [false nil]))
+                             [true (project-dep-tree full-path)])]
+        (when ok?
+          (log "Submitting to Dependabot API for" project-path)
+          (retry 2 (submit-snapshot (dependency-snapshot file (:resolved dep-tree {}) opts) opts)))
+        (assoc file :dep-tree dep-tree)))
     files))
 
 (defn- alert-for-project?
@@ -589,9 +708,9 @@
   [alerts outdated scannable-files & {:keys [github-step-summary]}]
 
   ;; TODO parallel ?
-  (doseq [file scannable-files]
-    (do
-      (spit github-step-summary (vuln-summary file alerts outdated) :append true))))
+  ;; a bb.edn without dependencies (see `mvn-scan`) has nothing to report
+  (doseq [file (filter :dep-tree scannable-files)]
+    (spit github-step-summary (vuln-summary file alerts outdated) :append true)))
 
 (def ^:private antq-working-dir
   "An empty directory antq is run from, shared by all antq runs so the Clojure CLI's classpath
@@ -612,8 +731,15 @@
           args))
 
 ;; TODO figure out if there's a way to set the SLF4J logging level for antq to INFO and not DEBUG
-(defn- outdated-cmd [dir]
-  (apply proc/sh (antq-cmd dir "--reporter=json")))
+(defn- outdated-cmd [dir & args]
+  (apply proc/sh (apply antq-cmd dir "--reporter=json" args)))
+
+(defn- edn-file? [path]
+  (try
+    (edn/read-string (slurp (str path)))
+    true
+    (catch Exception _
+      false)))
 
 (defn- strip-debug-lines [string]
   (->> (str/split string #"\n")
@@ -621,32 +747,37 @@
        (filter #(not (str/includes? % "] DEBUG ")))
        (str/join "\n")))
 
-(defn- list-outdated-for
-  [file]
+(defn- list-outdated-in
+  "antq's report on every project file in `dir` (see `report-for-file?`)."
+  [dir]
   {:post [(s/assert :antq/outdateds %)]}
 
-  (log "Generating antq report for" (:project-path file))
-  (let [dir (-> file :full-path fs/parent str)]
+  (log "Generating antq report for" dir)
+  (let [bb-edn (fs/path dir "bb.edn")
+        ;; antq reads project files as EDN, and fails on every file in the directory if one isn't
+        skip (when (and (fs/exists? bb-edn) (not (edn-file? bb-edn)))
+               (warn "antq can't read" (str bb-edn) "as it isn't EDN (e.g. a task has `#(...)`),"
+                     "so its outdated dependencies aren't listed and it can't be updated.")
+               ["--skip=babashka"])]
     (retry
       2
-      (do
-        (let [proc-output (outdated-cmd dir)
-              parsed-json (-> proc-output
-                              :out
-                              ;; because for whatever reason, sometimes antq dumps to stdout the full SLF4J DEBUG logging ???
-                              strip-debug-lines
-                              ((fn [s]
-                                 (try
-                                   (json/parse-string s csk/->kebab-case-keyword)
+      (let [proc-output (apply outdated-cmd dir skip)
+            parsed-json (-> proc-output
+                            :out
+                            ;; because for whatever reason, sometimes antq dumps to stdout the full SLF4J DEBUG logging ???
+                            strip-debug-lines
+                            ((fn [s]
+                               (try
+                                 (json/parse-string s csk/->kebab-case-keyword)
                                  (catch Exception e
                                    (let [err-msg (-> e .getMessage strip-debug-lines)]
                                      (log "Failed to parse JSON:" err-msg)))))))]
-          (when (nil? parsed-json)
-            (throw (ex-info (str "Could not generate antq report for dir: " (:project-path file))
-                            (merge {:notice "Output has been filtered of DEBUG lines"
-                                    :out (-> proc-output :out strip-debug-lines)}
-                                   (select-keys proc-output [:err :cmd])))))
-          parsed-json)))))
+        (when (nil? parsed-json)
+          (throw (ex-info (str "Could not generate antq report for dir: " dir)
+                          (merge {:notice "Output has been filtered of DEBUG lines"
+                                  :out (-> proc-output :out strip-debug-lines)}
+                                 (select-keys proc-output [:err :cmd])))))
+        parsed-json))))
 
 (defn- keys-eq-not-nil [k a b]
   (let [val-a (k a)
@@ -681,23 +812,25 @@
   (letfn [(canonical [path] (-> path fs/absolutize fs/normalize str))]
     (= (canonical (:full-path file)) (canonical (:file report)))))
 
-(defn- list-outdated [files & {:keys [ignore-dependencies]}]
-  (->> files
-       (map (fn [f] {:file (:project-path f)
-                     :reports (->> (list-outdated-for f)
-                                   (filter #(report-for-file? f %))
-                                   (filter #(antq-dependency-should-keep % ignore-dependencies)))}))
-       (reduce (fn [acc {:keys [file reports]}]
-                 (assoc acc
-                        file
-                        (reduce (fn [acc report]
-                                  (conj acc report))
-                                (get acc file #{})
-                                reports)))
-               {})
-       ;; projects without outdated dependencies are left out
-       (filter #(seq (val %)))
-       (into {})))
+(defn- list-outdated
+  "The outdated dependencies of each project file with any, by project path. antq is run once per
+  directory, as it reports on every project file in it, e.g. a deps.edn next to a bb.edn."
+  [files & {:keys [ignore-dependencies]}]
+  (let [dir-of #(-> % :full-path fs/parent str)
+        reports-by-dir (->> files
+                            (map dir-of)
+                            distinct
+                            (map (juxt identity list-outdated-in))
+                            (into {}))]
+    (->> files
+         (map (fn [f] [(:project-path f)
+                       (->> (get reports-by-dir (dir-of f))
+                            (filter #(report-for-file? f %))
+                            (filter #(antq-dependency-should-keep % ignore-dependencies))
+                            set)]))
+         ;; projects without outdated dependencies are left out
+         (filter #(seq (second %)))
+         (into {}))))
 
 (defn- antq-update [dir package version skip]
   {:pre [(s/assert fs/directory? dir)]}
@@ -739,11 +872,6 @@
   (let [bot-email (-> (git github-workspace "config" "user.email") :out str/trim)
         author-email (-> (git github-workspace "log" "-1" "--format=%ae" rev) :out str/trim)]
     (= author-email bot-email)))
-
-(defn- warn
-  "Logs a message as a GitHub Actions warning annotation."
-  [& msg]
-  (log (str "::warning::" (str/join " " msg))))
 
 (defn- branch-plan
   "Decides what to do with a PR branch before pushing an update to it"
@@ -881,13 +1009,14 @@
 (defn- antq-skip
   "The project types antq should skip, so it only updates the given project file and not the other
   files in its directory (e.g. a shadow-cljs.edn or GitHub workflows), which would otherwise be
-  committed to the project's PR. A pom.xml isn't skipped: only one tracked by git is left after
-  `mvn-scan` (see `remove-generated-pom`), and it should be kept in step with the project file.
+  committed to the project's PR. A pom.xml isn't skipped for a deps.edn or project.clj: only one
+  tracked by git is left after `mvn-scan` (see `remove-generated-pom`), and it should be kept in
+  step with the project file. It is skipped for a bb.edn, whose pom.xml is never in the workspace.
   Each type needs its own `--skip` option: antq validates the whole option value against the
   known types before splitting it on `:`, so `--skip=boot:gradle` is rejected."
   [full-path]
-  (let [own-type (if (= (fs/file-name full-path) "deps.edn") "clojure-cli" "leiningen")]
-    (sort (disj antq-project-types own-type "pom"))))
+  (let [own-type (get project-types (str (fs/file-name full-path)))]
+    (sort (disj antq-project-types own-type (when-not (bb-edn? full-path) "pom")))))
 
 (defn- antq-updates
   "The updates to run with antq for `file`, as [package version] pairs (a nil version means the
@@ -980,9 +1109,7 @@
                         (bail (ex-message e))))
         opts (assoc opts :base-branch base-branch)]
 
-    (let [deps-edn-files (list-files "deps.edn" opts)
-          project-clj-files (list-files "project.clj" opts)
-          project-files (concat deps-edn-files project-clj-files)]
+    (let [project-files (mapcat #(list-files % opts) (keys project-types))]
         (install-local-dependencies opts)
         (let [all-files (mvn-scan project-files opts)
               outdated (if-not (:security-updates-only opts)

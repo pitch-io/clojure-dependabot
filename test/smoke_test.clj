@@ -27,6 +27,22 @@
 
 (defn- noop [& args])
 
+(defmacro ^:private with-temp-dir
+  "Binds `sym` to the path of a new temporary directory, which is deleted after `body` runs."
+  [[sym] & body]
+  `(let [~sym (str (fs/create-temp-dir))]
+     (try
+       ~@body
+       (finally
+         (fs/delete-tree ~sym)))))
+
+(defmacro ^:private with-out-str-value
+  "Evaluates `body` with its output discarded, and returns its value."
+  [& body]
+  `(let [v# (atom nil)]
+     (with-out-str (reset! v# (do ~@body)))
+     @v#))
+
 ;; strings owned by the code under test, so the tests don't hard-code them
 (def ^:private commit-message #'clojure-dependabot/commit-message)
 (def ^:private pr-title #'clojure-dependabot/pr-title)
@@ -91,6 +107,55 @@
                                (report "d/local-root" "/ws/bar/deps.edn")])})]
         (is (= {"foo/deps.edn" #{"a/deps"} "foo/project.clj" #{"b/lein"}}
                (update-vals (list-outdated [deps-edn project-clj] {}) #(set (map :name %)))))))))
+
+(deftest test-list-outdated-runs-antq-once-per-directory
+  (testing "antq reports on every project file in a directory, so it's run once for all of them"
+    (let [report (fn [name file] {:name name :file file :version "1" :latest-version "2"})
+          dirs (atom [])
+          files [{:full-path "/ws/foo/deps.edn" :project-path "foo/deps.edn"}
+                 {:full-path "/ws/foo/bb.edn" :project-path "foo/bb.edn"}
+                 {:full-path "/ws/foo/project.clj" :project-path "foo/project.clj"}
+                 {:full-path "/ws/bar/bb.edn" :project-path "bar/bb.edn"}]]
+      (with-redefs [babashka.process/sh bail
+                    clojure-dependabot/outdated-cmd
+                    (fn [dir]
+                      (swap! dirs conj dir)
+                      {:out (json/generate-string
+                              [(report (str dir "/deps") (str dir "/deps.edn"))
+                               (report (str dir "/bb") (str dir "/bb.edn"))])})]
+        (is (= {"foo/deps.edn" #{"/ws/foo/deps"}
+                "foo/bb.edn" #{"/ws/foo/bb"}
+                "bar/bb.edn" #{"/ws/bar/bb"}}
+               (update-vals (with-out-str-value (list-outdated files {})) #(set (map :name %)))))
+        (is (= ["/ws/foo" "/ws/bar"] @dirs))))))
+
+(deftest test-list-outdated-skips-bb-edn-antq-cant-read
+  (testing "antq fails on a bb.edn that isn't EDN, so it's skipped and the other projects are still listed"
+    (with-temp-dir [dir]
+      (spit (str (fs/path dir "bb.edn")) "{:deps {b/b {:mvn/version \"1\"}} :tasks {t (run! #(prn %) [])}}")
+      (let [calls (atom [])
+            out (with-out-str
+                  (with-redefs [babashka.process/sh bail
+                                clojure-dependabot/outdated-cmd
+                                (fn [dir & args]
+                                  (swap! calls conj (vec args))
+                                  {:out (json/generate-string
+                                          [{:name "a/a" :file (str dir "/deps.edn") :version "1" :latest-version "2"}])})]
+                    (is (= {"deps.edn" #{"a/a"}}
+                           (update-vals (list-outdated [{:full-path (str (fs/path dir "deps.edn")) :project-path "deps.edn"}
+                                                        {:full-path (str (fs/path dir "bb.edn")) :project-path "bb.edn"}]
+                                                       {})
+                                        #(set (map :name %)))))))]
+        (is (= [["--skip=babashka"]] @calls))
+        (is (warned-about? out "bb.edn"))))
+    (testing "a bb.edn that is EDN isn't skipped"
+      (with-temp-dir [dir]
+        (spit (str (fs/path dir "bb.edn")) "{:deps {b/b {:mvn/version \"1\"}}}")
+        (let [calls (atom [])]
+          (with-redefs [babashka.process/sh bail
+                        clojure-dependabot/outdated-cmd (fn [_dir & args] (swap! calls conj (vec args)) {:out "[]"})]
+            (with-out-str (list-outdated [{:full-path (str (fs/path dir "bb.edn")) :project-path "bb.edn"}] {})))
+          (is (= [[]] @calls)))))))
 
 (deftest test-list-outdated-leaves-out-up-to-date-projects
   (let [deps-edn {:full-path "/ws/foo/deps.edn" :project-path "foo/deps.edn"}
@@ -169,15 +234,6 @@
     (is (antq-dependency-should-keep
            {:name "foo/bar" :version "1.2.3"}
            [{:group-id "foo" :artifact-id "bar" :version "4.5.6"}]))))
-
-(defmacro ^:private with-temp-dir
-  "Binds `sym` to the path of a new temporary directory, which is deleted after `body` runs."
-  [[sym] & body]
-  `(let [~sym (str (fs/create-temp-dir))]
-     (try
-       ~@body
-       (finally
-         (fs/delete-tree ~sym)))))
 
 (defn- workspace-changes
   "A stub for `workspace-changed?`: the workspace is clean when PRs start being managed, and then
@@ -267,7 +323,10 @@
       (is (= ["babashka" "boot" "circle-ci" "github-action" "gradle" "leiningen" "shadow-cljs"]
              (antq-skip "/ws/foo/deps.edn")))
       (is (= ["babashka" "boot" "circle-ci" "clojure-cli" "github-action" "gradle" "shadow-cljs"]
-             (antq-skip "/ws/foo/project.clj"))))))
+             (antq-skip "/ws/foo/project.clj"))))
+    (testing "a bb.edn's PR doesn't update a pom.xml, which belongs to another project in its directory"
+      (is (= ["boot" "circle-ci" "clojure-cli" "github-action" "gradle" "leiningen" "pom" "shadow-cljs"]
+             (antq-skip "/ws/foo/bb.edn"))))))
 
 (deftest test-antq-update
   (testing "each skipped project type is its own --skip option, as antq rejects `--skip=a:b`"
@@ -824,13 +883,13 @@
                  (map (juxt :project-path #(-> % :dep-tree :json :children first :artifact-id)) @scanned))
               "each project is returned with its own dependency tree, for the summaries")))
       (is (= [["/ws/clj" ["clojure" "-X:deps" "mvn-pom"]]
-              [nil ["gh" "api" "--method" "POST" "-H" "Accept: application/vnd.github+json"
-                    "/repos/owner/repo/dependency-graph/snapshots" "--input" "-"]]
               ["/ws/clj" ["git" "ls-files" "--" "pom.xml"]]
-              ["/ws/lein" ["lein" "pom"]]
               [nil ["gh" "api" "--method" "POST" "-H" "Accept: application/vnd.github+json"
                     "/repos/owner/repo/dependency-graph/snapshots" "--input" "-"]]
-              ["/ws/lein" ["git" "ls-files" "--" "pom.xml"]]]
+              ["/ws/lein" ["lein" "pom"]]
+              ["/ws/lein" ["git" "ls-files" "--" "pom.xml"]]
+              [nil ["gh" "api" "--method" "POST" "-H" "Accept: application/vnd.github+json"
+                    "/repos/owner/repo/dependency-graph/snapshots" "--input" "-"]]]
              @calls))
       (is (= [["clj/deps.edn"] ["lein/project.clj"]] (map #(keys (get % "manifests")) @submitted)))
       (is (= [{"source_location" "clj/deps.edn"} {"source_location" "lein/project.clj"}]
@@ -887,6 +946,218 @@
           (with-out-str (#'clojure-dependabot/mvn-scan [file] {})))
         (is (= "<project>original</project>" (slurp (str pom))))
         (is (= "" (git! workspace "status" "--porcelain")))))))
+
+(def ^:private generated-pom
+  "A pom.xml as `clojure -X:deps mvn-pom` generates it, with the CLI's own Clojure dependency."
+  (str "<project>\n"
+       "  <dependencies>\n"
+       "    <dependency>\n"
+       "      <groupId>org.clojure</groupId>\n"
+       "      <artifactId>clojure</artifactId>\n"
+       "      <version>1.12.7</version>\n"
+       "    </dependency>\n"
+       "    <dependency>\n"
+       "      <groupId>hiccup</groupId>\n"
+       "      <artifactId>hiccup</artifactId>\n"
+       "      <version>2.0.0</version>\n"
+       "    </dependency>\n"
+       "  </dependencies>\n"
+       "</project>\n"))
+
+(deftest test-remove-clojure-dependency
+  (let [pom ((var-get #'clojure-dependabot/remove-clojure-dependency) generated-pom)]
+    (is (not (str/includes? pom "<artifactId>clojure</artifactId>")))
+    (is (str/includes? pom "<artifactId>hiccup</artifactId>") "other dependencies are kept")
+    (is (str/includes? pom "<dependencies>\n    <dependency>\n      <groupId>hiccup</groupId>"))))
+
+(deftest test-read-bb-edn
+  (testing "a bb.edn whose tasks have code that isn't EDN is read"
+    (with-temp-dir [dir]
+      (let [path (str (fs/path dir "bb.edn"))]
+        (spit path (str "{:deps {foo/bar {:mvn/version \"1\"}}\n"
+                        " :tasks {a (run! #(println %) [1])\n"
+                        "         b (re-find #\"x+\" \"xx\")}}"))
+        (is (= {'foo/bar {:mvn/version "1"}}
+               (:deps (#'clojure-dependabot/read-bb-edn path))))))))
+
+(deftest test-bb-edn->deps-edn
+  (is (= {:deps {'foo/bar {:mvn/version "1"}
+                 'local/lib {:local/root "/ws/lib"}
+                 'abs/lib {:local/root "/abs/lib"}
+                 'git/lib {:git/url "https://example.com/lib.git" :git/sha "abc"}}
+          :mvn/repos {"private" {:url "https://example.com/maven"}}}
+         (#'clojure-dependabot/bb-edn->deps-edn
+           {:paths ["src"]
+            :deps {'not/these {:mvn/version "1"}}
+            :mvn/repos {"private" {:url "https://example.com/maven"}}
+            :tasks {'test {:extra-deps {'task/dep {:mvn/version "1"}} :task '(println)}}}
+           {'foo/bar {:mvn/version "1"}
+            'local/lib {:local/root "../lib"}
+            'abs/lib {:local/root "/abs/lib"}
+            'git/lib {:git/url "https://example.com/lib.git" :git/sha "abc"}}
+           "/ws/bb"))
+      "the given dependencies, with :local/root made absolute, and the bb.edn's Maven repositories"))
+
+(deftest test-bb-edn-dep-sets
+  (let [bb-edn-dep-sets #'clojure-dependabot/bb-edn-dep-sets
+        deps {'a/a {:mvn/version "1"}}]
+    (testing "the :deps, and each distinct task :extra-deps along with the :deps, as the tasks run with both"
+      (is (= [{:label ":deps" :deps deps :task? false}
+              {:label ":extra-deps of lint, test" :deps (assoc deps 'b/b {:mvn/version "1"}) :task? true}
+              {:label ":extra-deps of release" :deps (assoc deps 'c/c {:mvn/version "1"}) :task? true}]
+             (bb-edn-dep-sets {:deps deps
+                               :tasks {:requires '([clojure.string :as str])
+                                       'test {:extra-deps {'b/b {:mvn/version "1"}} :task '(println)}
+                                       'lint {:extra-deps {'b/b {:mvn/version "1"}} :task '(println)}
+                                       'release {:extra-deps {'c/c {:mvn/version "1"}}}
+                                       'plain {:task '(println)}
+                                       'short '(println)
+                                       :not-a-task {:extra-deps {'d/d {:mvn/version "1"}}}}}))
+          "keys that aren't symbols aren't tasks, so babashka doesn't use their :extra-deps"))
+    (testing "tasks' :extra-deps without :deps"
+      (is (= [{:label ":extra-deps of t" :deps {'b/b {:mvn/version "1"}} :task? true}]
+             (bb-edn-dep-sets {:tasks {'t {:extra-deps {'b/b {:mvn/version "1"}}}}}))))
+    (testing "no dependencies"
+      (is (empty? (bb-edn-dep-sets {:tasks {'t '(println)}})))
+      (is (empty? (bb-edn-dep-sets {}))))))
+
+(defn- scan-bb-edn!
+  "Runs `mvn-scan` on a workspace's bb.edn with `content`, next to a deps.edn, with the pom.xml
+  generation stubbed to write `generated-pom`. Returns what was scanned and submitted."
+  [workspace content]
+  (spit (str (fs/path workspace "bb.edn")) content)
+  (spit (str (fs/path workspace "deps.edn")) "{:deps {not/bb {:mvn/version \"1\"}}}")
+  (let [file {:full-path (str (fs/path workspace "bb.edn")) :project-path "bb.edn"}
+        pom-dirs (atom [])
+        trees (atom [])
+        submitted (atom [])
+        scanned (atom nil)]
+    (with-redefs [babashka.process/sh bail
+                  clojure-dependabot/sh (fn [opts & args]
+                                          (is (= ["clojure" "-X:deps" "mvn-pom"] args))
+                                          (swap! pom-dirs conj (:dir opts))
+                                          (spit (str (fs/path (:dir opts) "pom.xml")) generated-pom)
+                                          {:out ""})
+                  ;; each Maven dependency is a direct dependency in the tree
+                  clojure-dependabot/mvn-tree (fn [dir]
+                                                (let [deps-edn (read-string (slurp (str (fs/path dir "deps.edn"))))]
+                                                  (swap! trees conj {:deps-edn deps-edn
+                                                                     :pom (slurp (str (fs/path dir "pom.xml")))})
+                                                  {:text "tree"
+                                                   :json {:group-id "p" :artifact-id "p"
+                                                          :children (for [[lib coord] (sort-by key (:deps deps-edn))
+                                                                          :when (:mvn/version coord)]
+                                                                      {:group-id (namespace lib) :artifact-id (name lib)
+                                                                       :version (:mvn/version coord) :type "jar" :scope "compile"})}}))
+                  clojure-dependabot/submit-snapshot (fn [snapshot _opts] (swap! submitted conj snapshot))]
+      (with-out-str (reset! scanned (#'clojure-dependabot/mvn-scan [file] {}))))
+    {:pom-dirs @pom-dirs :trees @trees :submitted @submitted :scanned @scanned}))
+
+(deftest test-mvn-scan-bb-edn
+  (with-temp-dir [workspace]
+    (let [{:keys [pom-dirs trees submitted scanned]}
+          (scan-bb-edn! workspace (str "{:deps {hiccup/hiccup {:mvn/version \"2.0.0\"}\n"
+                                       "        local/lib {:local/root \"lib\"}}\n"
+                                       " :tasks {a #(println %)}}"))
+          [pom-dir] pom-dirs
+          [{:keys [deps-edn pom]}] trees]
+      (testing "the pom.xml is generated from the bb.edn's dependencies, outside the workspace"
+        (is (= 1 (count pom-dirs)))
+        (is (not (str/starts-with? pom-dir workspace)) "not next to the deps.edn, whose dependencies would be mixed in")
+        (is (= {:deps {'hiccup/hiccup {:mvn/version "2.0.0"}
+                       'local/lib {:local/root (str (fs/path workspace "lib"))}}}
+               deps-edn)))
+      (testing "the Clojure CLI's own Clojure dependency is removed, as babashka doesn't use it"
+        (is (not (str/includes? pom "<artifactId>clojure</artifactId>")))
+        (is (str/includes? pom "<artifactId>hiccup</artifactId>")))
+      (testing "nothing is left behind"
+        (is (not (fs/exists? pom-dir)))
+        (is (= #{"bb.edn" "deps.edn"} (set (map (comp str fs/file-name) (fs/list-dir workspace))))))
+      (testing "the snapshot names the bb.edn as its manifest"
+        (is (= ["bb.edn"] (map #(-> % :manifests keys first) submitted)))
+        (is (= ["pkg:maven/hiccup/hiccup@2.0.0?type=jar"]
+               (-> submitted first :manifests (get "bb.edn") :resolved keys))))
+      (is (= ";; :deps\ntree" (-> scanned first :dep-tree :text))))))
+
+(deftest test-mvn-scan-bb-edn-task-extra-deps
+  (with-temp-dir [workspace]
+    (let [{:keys [trees submitted scanned]}
+          (scan-bb-edn! workspace (str "{:deps {a/a {:mvn/version \"1\"}}\n"
+                                       " :tasks {test {:extra-deps {b/b {:mvn/version \"1\"}} :task (run! #(prn %) [])}\n"
+                                       "         lint {:extra-deps {b/b {:mvn/version \"1\"}}}\n"
+                                       "         old {:extra-deps {a/a {:mvn/version \"0.9\"}}}}}"))
+          resolved (-> submitted first :manifests (get "bb.edn") :resolved)]
+      (testing "each distinct set of :extra-deps is resolved with the :deps, as the tasks run with both"
+        (is (= [{'a/a {:mvn/version "1"}}
+                {'a/a {:mvn/version "1"} 'b/b {:mvn/version "1"}}
+                {'a/a {:mvn/version "0.9"}}]
+               (map (comp :deps :deps-edn) trees))))
+      (testing "every set is in the bb.edn's one snapshot, with dependencies only tasks use as development"
+        (is (= {"pkg:maven/a/a@1?type=jar" ["direct" "runtime"]
+                "pkg:maven/b/b@1?type=jar" ["direct" "development"]
+                "pkg:maven/a/a@0.9?type=jar" ["direct" "development"]}
+               (update-vals resolved (juxt :relationship :scope)))))
+      (testing "the summary has each set's tree"
+        (is (= ";; :deps\ntree\n;; :extra-deps of lint, test\ntree\n;; :extra-deps of old\ntree"
+               (-> scanned first :dep-tree :text)))))))
+
+(deftest test-mvn-scan-bb-edn-keeps-declared-clojure
+  (with-temp-dir [workspace]
+    (let [{:keys [trees]} (scan-bb-edn! workspace "{:deps {org.clojure/clojure {:mvn/version \"1.12.7\"}}}")]
+      (is (str/includes? (:pom (first trees)) "<artifactId>clojure</artifactId>")
+          "a bb.edn that depends on Clojure itself keeps it"))))
+
+(deftest test-mvn-scan-bb-edn-without-deps
+  (testing "a bb.edn with only tasks gets an empty snapshot, without running Maven, and no summary"
+    (with-temp-dir [workspace]
+      (let [{:keys [pom-dirs submitted scanned]} (scan-bb-edn! workspace "{:tasks {a (println \"hi\")}}")]
+        (is (empty? pom-dirs))
+        (is (= [{}] (map #(-> % :manifests (get "bb.edn") :resolved) submitted))
+            "a snapshot submitted while it had dependencies is replaced")
+        (is (nil? (-> scanned first :dep-tree)))
+        (let [summary (str (fs/path workspace "summary.html"))]
+          (with-out-str
+            (#'clojure-dependabot/vuln-summaries [] nil
+                                                  (conj scanned {:project-path "deps.edn" :dep-tree {:text ""}})
+                                                  {:github-step-summary summary}))
+          (is (str/includes? (slurp summary) "<h1>deps.edn</h1>"))
+          (is (not (str/includes? (slurp summary) "bb.edn"))))))))
+
+;; a task-only bb.edn whose dependencies are in a private Maven repo the action can't reach
+(deftest test-mvn-scan-bb-edn-unresolvable
+  (with-temp-dir [workspace]
+    (fs/create-dirs (fs/path workspace "tools/release"))
+    (spit (str (fs/path workspace "tools/release/bb.edn"))
+          (str "{:tasks {release {:extra-deps {com.acme/internal-cli {:mvn/version \"1.2.0\"}}\n"
+               "                  :task (exec 'acme.release/run)}}}"))
+    (let [files [{:full-path (str (fs/path workspace "tools/release/bb.edn")) :project-path "tools/release/bb.edn"}
+                 {:full-path "/ws/clj/deps.edn" :project-path "clj/deps.edn"}
+                 {:full-path "/ws/lein/project.clj" :project-path "lein/project.clj"}]
+          submitted (atom [])
+          scanned (atom nil)
+          out (with-redefs [babashka.process/sh bail
+                            clojure-dependabot/sh (fn [opts & args]
+                                                    (when (and (= ["clojure" "-X:deps" "mvn-pom"] args)
+                                                               (str/includes? (:dir opts) "clojure-dependabot-bb-edn-"))
+                                                      (throw (ex-info "Process erred"
+                                                                      {:err "Could not find artifact com.acme:internal-cli:jar:1.2.0\n"})))
+                                                    {:out ""})
+                            clojure-dependabot/mvn-tree (fn [_dir] {:text "tree" :json {:group-id "p" :artifact-id "p"}})
+                            clojure-dependabot/submit-snapshot (fn [snapshot _opts] (swap! submitted conj snapshot))]
+                (with-out-str (reset! scanned (#'clojure-dependabot/mvn-scan files {}))))]
+      (testing "the bb.edn is skipped with a warning naming it and the error"
+        (is (warned-about? out "tools/release/bb.edn"))
+        (is (str/includes? out "Could not find artifact com.acme:internal-cli")))
+      (testing "the projects after it are still scanned and submitted"
+        (is (= ["clj/deps.edn" "lein/project.clj"] (map #(-> % :manifests keys first) @submitted)))
+        (is (= [nil "tree" "tree"] (map #(-> % :dep-tree :text) @scanned))))
+      (testing "no snapshot is submitted for the bb.edn, so its last one isn't emptied"
+        (is (not-any? #(contains? (:manifests %) "tools/release/bb.edn") @submitted)))
+      (testing "the summary leaves out the bb.edn"
+        (let [summary (str (fs/path workspace "summary.html"))]
+          (with-out-str (#'clojure-dependabot/vuln-summaries [] nil @scanned {:github-step-summary summary}))
+          (is (str/includes? (slurp summary) "<h1>clj/deps.edn</h1>"))
+          (is (not (str/includes? (slurp summary) "bb.edn"))))))))
 
 (deftest test-vuln-summary-keeps-columns-without-cve
   (let [vuln-summary #'clojure-dependabot/vuln-summary

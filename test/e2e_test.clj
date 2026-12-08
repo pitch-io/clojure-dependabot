@@ -67,7 +67,7 @@
   "The project files clojure-dependabot is expected to scan in `repo`."
   [repo]
   (->> (str/split-lines (cmd! repo "git" "ls-files"))
-       (filter #(#{"deps.edn" "project.clj"} (fs/file-name %)))
+       (filter #(#{"deps.edn" "project.clj" "bb.edn"} (fs/file-name %)))
        set))
 
 (defn- relay
