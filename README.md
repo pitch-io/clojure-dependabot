@@ -2,7 +2,9 @@
 
 Dependabot doesn't directly support Clojure projects, but it is possible to send the dependencies list to Dependabot through GitHub [Submission API](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/using-the-dependency-submission-api).
 
-This GitHub Action looks for all `project.clj` and `deps.edn` in the repository and sends the list of dependencies (both primary dependencies and transitive dependencies) to Dependabot. If enabled, it can open pull-requests to update packages.
+This GitHub Action looks for all `project.clj`, `deps.edn` and `bb.edn` in the repository and sends the list of dependencies (both primary dependencies and transitive dependencies) to Dependabot. If enabled, it can open pull-requests to update packages.
+
+For a `bb.edn`, its `:deps` and its tasks' `:extra-deps` are reported, the latter with the `development` scope if only tasks use them. The libraries built into babashka are not. A `bb.edn` without any dependencies is left out of the summary. A `bb.edn` that isn't plain EDN (e.g. a task uses `#(...)`) is still reported to Dependabot, but [antq](https://github.com/liquidz/antq) can't read it, so its outdated dependencies aren't listed and pull-requests can't update it.
 
 **Maintainers:** ☁️ Pitch Cloud Engineering Team (https://www.pitch.com)
 
